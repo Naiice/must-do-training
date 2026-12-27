@@ -92,10 +92,11 @@ function readDuration(file) {
   });
 }
 
+const access = r => !r.required ? 'ไม่ต้องดู' : r.can_enter ? 'เข้าได้' : 'ยังเข้าไม่ได้';
 export async function peopleView(app) {
   app.innerHTML = `<section class="admin"><div class="bar-row"><div><h1>สิทธิ์เข้าไลน์</h1><p class="muted" id="sum"></p></div>
     <label>ไลน์<select id="line"><option value="*">ทุกไลน์</option></select></label>
-    <label>สถานะ<select id="st"><option value="">ทั้งหมด</option><option value="no">ยังเข้าไม่ได้</option><option value="ok">เข้าได้</option><option value="face">ยังไม่มีข้อมูลใบหน้า</option></select></label>
+    <label>สถานะ<select id="st"><option value="req">คนที่ต้องดู</option><option value="no">ยังเข้าไม่ได้</option><option value="ok">เข้าได้</option><option value="face">ต้องดู แต่ยังไม่มีข้อมูลใบหน้า</option><option value="">พนักงานทุกคน</option></select></label>
     <label>ค้นหา<input id="q" type="search" placeholder="รหัส ชื่อ หรือคลิปที่ค้าง"></label><button class="btn plain" id="csv">ดาวน์โหลด CSV</button></div><div class="table"><p class="empty">กำลังโหลด</p></div></section>`;
   let rows, shown = [];
   try { rows = await rpc('training_employee_status'); } catch (e) { return fail($('.table'), e); }
@@ -103,12 +104,12 @@ export async function peopleView(app) {
   [...new Set(rows.map(r => r.line || ''))].sort((a, b) => a.localeCompare(b, 'th', { numeric: true })).forEach(l => $('#line').add(new Option(lineLabel(l), l)));
   const draw = () => {
     const l = $('#line').value, st = $('#st').value, q = $('#q').value.trim().toLowerCase();
-    shown = rows.filter(r => (l === '*' || (r.line || '') === l) && (!st || (st === 'face' ? !r.has_face : r.can_enter === (st === 'ok'))) && (!q || (r.id + ' ' + r.name + ' ' + r.missing.join(' ')).toLowerCase().includes(q)));
-    $('#sum').textContent = `เข้าไลน์ได้ ${shown.filter(r => r.can_enter).length} จาก ${shown.length} คน`;
-    $('.table').innerHTML = shown.length ? `<table><thead><tr><th>รหัส</th><th>ชื่อ</th><th>ไลน์</th><th>Section</th><th>กะ</th><th class="num">ผ่านในกะนี้</th><th>คลิปที่ยังค้าง</th><th>สถานะ</th></tr></thead><tbody>${shown.map(r => `<tr><td>${esc(r.id)}</td><td>${esc(r.name)}${r.has_face ? '' : '<br><span class="muted">ยังไม่มีข้อมูลใบหน้า</span>'}</td><td>${esc(lineLabel(r.line))}</td><td>${esc(r.section)}</td><td>${esc(r.shift)}</td><td class="num">${r.passed}/${r.required}</td><td>${r.missing.map(esc).join('<br>')}</td><td><span class="state ${r.can_enter ? 'ok' : 'no'}">${r.can_enter ? 'เข้าได้' : 'ยังเข้าไม่ได้'}</span>${r.valid_until ? `<br><span class="muted">ถึง ${hhmm(r.valid_until)} น.</span>` : ''}</td></tr>`).join('')}</tbody></table>` : `<p class="empty">ไม่มีพนักงานตามเงื่อนไขนี้</p>`;
+    shown = rows.filter(r => (l === '*' || (r.line || '') === l) && (!st || (r.required > 0 && (st === 'req' || (st === 'face' ? !r.has_face : r.can_enter === (st === 'ok'))))) && (!q || (r.id + ' ' + r.name + ' ' + r.missing.join(' ')).toLowerCase().includes(q)));
+    $('#sum').textContent = `ผ่านครบ ${shown.filter(r => r.required && r.can_enter).length} จาก ${shown.filter(r => r.required).length} คนที่ต้องดู`;
+    $('.table').innerHTML = shown.length ? `<table><thead><tr><th>รหัส</th><th>ชื่อ</th><th>ไลน์</th><th>Section</th><th>กะ</th><th class="num">ผ่านในกะนี้</th><th>คลิปที่ยังค้าง</th><th>สถานะ</th></tr></thead><tbody>${shown.map(r => `<tr><td>${esc(r.id)}</td><td>${esc(r.name)}${r.has_face ? '' : '<br><span class="muted">ยังไม่มีข้อมูลใบหน้า</span>'}</td><td>${esc(lineLabel(r.line))}</td><td>${esc(r.section)}</td><td>${esc(r.shift)}</td><td class="num">${r.passed}/${r.required}</td><td>${r.missing.map(esc).join('<br>')}</td><td>${r.required ? `<span class="state ${r.can_enter ? 'ok' : 'no'}">${access(r)}</span>` : `<span class="muted">${access(r)}</span>`}${r.valid_until ? `<br><span class="muted">ถึง ${hhmm(r.valid_until)} น.</span>` : ''}</td></tr>`).join('')}</tbody></table>` : `<p class="empty">ไม่มีพนักงานตามเงื่อนไขนี้</p>`;
   };
   ['line', 'st', 'q'].forEach(id => $('#' + id).oninput = draw);
-  $('#csv').onclick = () => csv(`line-access-${today()}.csv`, ['รหัส', 'ชื่อ', 'ไลน์', 'Section', 'กะ', 'ดูผ่าน', 'ต้องดู', 'คลิปที่ยังค้าง', 'มีข้อมูลใบหน้า', 'สถานะ', 'ใช้ได้ถึง'], shown.map(r => [r.id, r.name, r.line, r.section, r.shift, r.passed, r.required, r.missing.join(' | '), r.has_face ? 'มี' : 'ไม่มี', r.can_enter ? 'เข้าได้' : 'ยังเข้าไม่ได้', when(r.valid_until)]));
+  $('#csv').onclick = () => csv(`line-access-${today()}.csv`, ['รหัส', 'ชื่อ', 'ไลน์', 'Section', 'กะ', 'ดูผ่าน', 'ต้องดู', 'คลิปที่ยังค้าง', 'มีข้อมูลใบหน้า', 'สถานะ', 'ใช้ได้ถึง'], shown.map(r => [r.id, r.name, r.line, r.section, r.shift, r.passed, r.required, r.missing.join(' | '), r.has_face ? 'มี' : 'ไม่มี', access(r), when(r.valid_until)]));
   draw();
 }
 
