@@ -2,15 +2,17 @@ import { $, esc, clock, hhmm, sleep, REASON } from './ui.js';
 import { LANGS, setLang, t } from './lang.js';
 import { rpc } from './api.js';
 import { openClip } from './clips.js';
+import { checkStation } from './station.js';
 import { loadModels, openCamera, closeCamera, descriptor, distance, gaze, isDark } from './vision.js';
 import { calibrate, classify, AttentionMeter } from './attention.js';
 
 const lineLabel = l => !l ? t('ไม่ระบุไลน์') : /^\d+$/.test(l) ? t('ไลน์ {n}', { n: l }) : l;
+const STATION = 'training-station';
 const demo = () => window.TRAINING_CONFIG.demo;
 
 // mode 'kiosk' = ดูวิดีโอ, 'gate' = ตรวจสิทธิ์หน้าไลน์
 export function scanView(app, mode) {
-  let alive = true, stream, wake;
+  let alive = true, stream, wake, station = null, change = false, cancel = () => {};
   const cam = document.createElement('video');
   const run = async () => {
     app.innerHTML = `<section class="scan"><div class="camera"></div><div class="side"><h1>กำลังเตรียมกล้อง</h1><p class="muted">ครั้งแรกอาจใช้เวลาสักครู่</p></div></section>`;
@@ -23,8 +25,10 @@ export function scanView(app, mode) {
     } catch (e) { return alive && problem(e.message, run); }
     while (alive) {
       try {
+        if (mode === 'gate' && !station) { station = await pickStation(change); change = false; if (!alive) return; }
         const person = await scan();
         if (!alive) return;
+        if (!person) { station = null; continue; } // กดเปลี่ยนจุดตรวจ
         if (mode === 'gate') { await gate(person); continue; }
         const code = await askLanguage(person);
         if (!alive) return;
@@ -48,12 +52,13 @@ export function scanView(app, mode) {
 
   async function scan() {
     setLang('th', app); // คนถัดไปเริ่มใหม่เสมอ
-    side(`<h1>${mode === 'gate' ? 'สแกนใบหน้าก่อนเข้าไลน์' : 'สแกนใบหน้าเพื่อเริ่มดูวิดีโอ'}</h1><p class="also"><span lang="my">စကန်ဖတ်ရန် ကင်မရာကိုကြည့်ပါ</span><span lang="zh">请看向摄像头</span></p><p id="hint" role="status">กำลังหาใบหน้า</p><div id="extra"></div>`);
+    side(`${mode === 'gate' ? `<p class="station">จุดตรวจ: <b>${station.map(s => esc(s.title)).join(', ')}</b> <button class="btn plain" id="change">เปลี่ยน</button></p><h1>สแกนใบหน้าก่อนเข้าไลน์</h1>` : '<h1>สแกนใบหน้าเพื่อเริ่มดูวิดีโอ</h1>'}<p class="also"><span lang="my">စကန်ဖတ်ရန် ကင်မရာကိုကြည့်ပါ</span><span lang="zh">请看向摄像头</span></p><p id="hint" role="status">กำลังหาใบหน้า</p><div id="extra"></div>`);
+    if (mode === 'gate') $('#change').onclick = () => { change = true; };
     if (demo()) enrollBox();
     let last = null, unknown = 0, missing = 0;
-    while (alive) {
+    while (alive && !change) {
       const f = await descriptor(cam);
-      if (!alive) return;
+      if (!alive || change) return;
       const hint = $('#hint');
       if (!f) {
         last = null;
@@ -64,7 +69,7 @@ export function scanView(app, mode) {
       else {
         missing = 0;
         const p = await rpc('training_identify', { p_descriptor: f.value });
-        if (!alive) return;
+        if (!alive || change) return;
         if (!p.found) {
           last = null;
           if (demo()) hint.textContent = 'พบใบหน้าแล้ว แต่ยังไม่ได้บันทึกในโหมดทดลอง กดปุ่มด้านล่าง';
@@ -114,11 +119,34 @@ export function scanView(app, mode) {
   const until = x => x.valid_until ? `<p><b>${t('ใช้ได้ถึง {time} น.', { time: hhmm(x.valid_until) })}</b></p>` : '';
 
   async function gate(p) {
-    const left = p.videos.filter(v => !v.passed_at);
-    app.innerHTML = `<section class="verdict ${p.can_enter ? 'ok' : 'no'}"><h1>${p.can_enter ? 'เข้าไลน์ได้' : 'ยังเข้าไลน์ไม่ได้'}</h1>
-      ${who(p)}${until(p)}${left.length ? `<p>ต้องดูวิดีโอให้ผ่านก่อน</p><ul>${left.map(v => `<li>${esc(v.title)}</li>`).join('')}</ul>` : ''}</section>`;
-    await pause(6000);
+    const r = checkStation(station, p.videos), list = a => `<ul>${a.map(v => `<li>${esc(v.title)}</li>`).join('')}</ul>`;
+    app.innerHTML = `<section class="verdict ${r.ok ? 'ok' : 'no'}"><h1>${r.ok ? 'เข้าได้' : r.none.length ? 'ไม่มีสิทธิ์' : 'ยังเข้าไม่ได้'}</h1>
+      ${who(p)}${until(r)}${r.ok ? list(station) : ''}${r.none.length ? `<p>ไม่มีรายชื่อใน process นี้</p>${list(r.none)}` : ''}${r.left.length ? `<p>ต้องดูวิดีโอให้ผ่านก่อน</p>${list(r.left)}` : ''}<button class="btn plain">เปลี่ยนจุดตรวจ</button></section>`;
+    if (!await pause(6000)) change = true;
   }
+
+  // เลือกว่าเครื่องนี้ตรวจ process ไหน จำไว้ในเครื่อง ถามใหม่เมื่อคลิปที่เลือกถูกปิดใช้งาน
+  async function pickStation(ask) {
+    const all = await rpc('training_stations');
+    let saved = []; try { saved = JSON.parse(localStorage.getItem(STATION)) || []; } catch {}
+    const found = all.filter(v => saved.includes(v.id));
+    if (!ask && saved.length && found.length === saved.length) return found;
+    if (!alive) return null;
+    if (!all.length) throw new Error('ยังไม่มีวิดีโอที่เปิดใช้งาน ให้ผู้ดูแลเพิ่มวิดีโอก่อน');
+    side(`<h1>เครื่องนี้ตรวจ process ไหน</h1><form><div class="checks">${all.map(v => `<label><input type="checkbox" name="s" value="${esc(v.id)}" ${saved.includes(v.id) ? 'checked' : ''}>${esc(v.title)}</label>`).join('')}</div>
+      <p class="muted">ถ้าเลือกหลายรายการ พนักงานต้องผ่านครบทุกรายการ</p><p class="error" role="alert"></p><button class="btn big">เริ่มตรวจ</button></form>`);
+    return new Promise(done => {
+      cancel = () => done(null);
+      $('.side form').onsubmit = e => {
+        e.preventDefault();
+        const ids = new FormData(e.target).getAll('s');
+        if (!ids.length) { $('.side .error').textContent = 'เลือกอย่างน้อยหนึ่งรายการ'; return; }
+        try { localStorage.setItem(STATION, JSON.stringify(ids)); } catch {}
+        done(all.filter(v => ids.includes(v.id)));
+      };
+    });
+  }
+
   // นับถอยหลังแล้วไปต่อเอง คืน false ถ้ากดปุ่มออก
   function pause(ms) {
     return new Promise(done => {
@@ -134,6 +162,10 @@ export function scanView(app, mode) {
   // เล่นทุกคลิปที่ค้างต่อกันเอง ไม่ผ่านก็เล่นคลิปเดิมซ้ำจนกว่าจะผ่าน
   async function train(p) {
     const pending = p.videos.filter(v => !v.passed_at);
+    if (!p.videos.length) { // ไม่ได้อยู่ใน process ที่ต้องดู จึงไม่แสดงว่าได้สิทธิ์
+      app.innerHTML = `<section class="verdict none"><h1>${t('ไม่มีวิดีโอที่ต้องดู')}</h1>${who(p)}<p>${t('ไม่มีรายชื่อใน Key process ถ้าไม่ถูกต้อง แจ้งหัวหน้างาน')}</p></section>`;
+      return void await pause(6000);
+    }
     if (!pending.length) {
       app.innerHTML = `<section class="verdict ok"><h1>${t('เข้าไลน์ได้')}</h1>${who(p)}<p>${t('ไม่มีวิดีโอค้าง เข้าไลน์ได้')}</p>${until(p)}</section>`;
       return void await pause(6000);
@@ -264,5 +296,5 @@ export function scanView(app, mode) {
   }
 
   run();
-  return () => { alive = false; setLang('th', app); closeCamera(stream); wake?.release?.(); };
+  return () => { alive = false; cancel(); setLang('th', app); closeCamera(stream); wake?.release?.(); };
 }

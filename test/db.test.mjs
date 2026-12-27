@@ -72,6 +72,14 @@ test('สิทธิ์หมดเมื่อจบกะ และดูก�
   await db.exec(`update public.training_sessions set finished_at = finished_at + interval '16 hours' where employee_id = 'T0002' and status = 'passed'`);
 });
 
+test('รายการจุดตรวจและเวลาหมดสิทธิ์รายคลิป', async () => {
+  const st = await rpc(db, KIOSK, 'training_stations');
+  const p = await rpc(db, KIOSK, 'training_identify', { p_descriptor: face(2) });
+  const v = p.videos.find(x => x.passed_at);
+  assert.ok(st.some(s => s.id === v.id)); assert.ok(new Date(v.valid_until) > new Date());
+  await assert.rejects(rpc(db, STRANGER, 'training_stations'));
+});
+
 test('กำหนดคลิปตามรหัสพนักงาน และแก้รายชื่อได้', async () => {
   const see = async seed => (await rpc(db, KIOSK, 'training_identify', { p_descriptor: face(seed) })).videos.map(v => v.title);
   const kp = { p_title: 'Key process', p_audience: 'employees', p_target_lines: ['4'] };
